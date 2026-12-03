@@ -15,7 +15,7 @@ use language::{DiskState, File};
 use rpc::{AnyProtoClient, ErrorExt as _, TypedEnvelope, proto};
 use std::future::Future;
 use std::num::NonZeroU64;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use util::{ResultExt, rel_path::RelPath};
 use worktree::{LoadedBinaryFile, PathChange, Worktree, WorktreeId};
@@ -261,6 +261,45 @@ impl ImageItem {
         }));
         Some(rx)
     }
+}
+
+pub fn is_spreadsheet_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["xlsx", "xls", "xlsm", "xlsb", "ods"]
+                .iter()
+                .any(|supported| extension.eq_ignore_ascii_case(supported))
+        })
+}
+
+pub fn is_document_file(path: &Path) -> bool {
+    is_spreadsheet_file(path)
+        || path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                ["pdf", "docx", "doc", "odt", "rtf", "pptx", "ppt", "odp"]
+                    .iter()
+                    .any(|supported| extension.eq_ignore_ascii_case(supported))
+            })
+}
+
+pub fn is_media_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            [
+                "mp4", "webm", "mov", "mkv", "avi", "wmv", "m4v", "mp3", "wav", "ogg", "flac",
+                "m4a", "aac", "opus",
+            ]
+            .iter()
+            .any(|supported| extension.eq_ignore_ascii_case(supported))
+        })
+}
+
+pub fn is_previewable_non_text_file(path: &Path) -> bool {
+    is_document_file(path) || is_media_file(path)
 }
 
 pub fn is_image_file(project: &Entity<Project>, path: &ProjectPath, cx: &App) -> bool {
