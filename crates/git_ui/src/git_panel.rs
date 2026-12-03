@@ -2985,6 +2985,9 @@ impl GitPanel {
             self.toggle_directory(&dir_entry.key, window, cx);
             return;
         }
+        if self.open_selected_file_preview(true, window, cx) {
+            return;
+        }
         if self.is_branch_mode() {
             let entry = self
                 .selected_entry
@@ -3049,6 +3052,9 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.open_selected_file_preview(false, window, cx) {
+            return;
+        }
         // A file diff shows uncommitted changes, so branch rows open the
         // branch diff instead.
         if self.is_branch_mode() {
@@ -3095,6 +3101,52 @@ impl GitPanel {
         }
 
         self.marked_file_rows()
+    }
+
+    fn open_selected_file_preview(
+        &mut self,
+        allow_preview: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.effective_status_entries().len() != 1 {
+            return false;
+        }
+        let Some(entry) = self
+            .selected_entry
+            .and_then(|index| self.entries.get(index))
+            .and_then(GitListEntry::status_entry)
+        else {
+            return false;
+        };
+        if entry.status.is_deleted() {
+            return false;
+        }
+        let Some(project_path) = self.active_repository.as_ref().and_then(|repository| {
+            repository
+                .read(cx)
+                .repo_path_to_project_path(&entry.repo_path, cx)
+        }) else {
+            return false;
+        };
+        let previewable_non_text = self
+            .project
+            .read(cx)
+            .absolute_path(&project_path, cx)
+            .is_some_and(|path| project::image_store::is_previewable_non_text_file(&path));
+        if !previewable_non_text
+            && !project::image_store::is_image_file(&self.project, &project_path, cx)
+        {
+            return false;
+        }
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace
+                    .open_path_preview(project_path, None, false, allow_preview, true, window, cx)
+                    .detach_and_notify_err(self.workspace.clone(), window, cx);
+            })
+            .log_err();
+        true
     }
 
     fn view_file(&mut self, _: &ViewFile, window: &mut Window, cx: &mut Context<Self>) {
@@ -14802,6 +14854,55 @@ mod tests {
 
             assert_eq!(active_path.path, rel_path("untracked").into_arc());
         });
+    }
+
+    #[gpui::test]
+    async fn test_open_untracked_image_preview_from_changes(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(image_viewer::init);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "image.ppm": "P3\n1 1\n255\n255 0 0\n",
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |workspace, _| workspace.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        let panel = workspace.update_in(cx, GitPanel::new);
+        cx.update_window_entity(&panel, |panel, _, _| {
+            std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
+        })
+        .await;
+        for solo in [false, true] {
+            panel.update_in(cx, |panel, window, cx| {
+                panel.selected_entry = panel
+                    .entries
+                    .iter()
+                    .position(|entry| entry.status_entry().is_some());
+                if solo {
+                    panel.open_solo_diff(&menu::SecondaryConfirm, window, cx);
+                } else {
+                    panel.open_diff(&menu::Confirm, window, cx);
+                }
+            });
+            cx.run_until_parked();
+            workspace.update_in(cx, |workspace, _, cx| {
+                assert!(
+                    workspace
+                        .active_item_as::<image_viewer::ImageView>(cx)
+                        .is_some()
+                );
+                assert!(workspace.item_of_type::<ProjectDiff>(cx).is_none());
+            });
+        }
     }
 
     #[gpui::test]

@@ -1,3 +1,4 @@
+mod document_viewer;
 mod image_info;
 mod image_viewer_settings;
 
@@ -1149,6 +1150,7 @@ impl ToolbarItemView for ImageViewToolbarControls {
 }
 
 pub fn init(cx: &mut App) {
+    document_viewer::init(cx);
     workspace::register_project_item::<ImageView>(cx);
     workspace::register_serializable_item::<ImageView>(cx);
 }
