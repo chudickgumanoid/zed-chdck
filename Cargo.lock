@@ -14370,6 +14370,7 @@ name = "project_panel"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "client",
  "collections",
  "criterion",
@@ -14381,6 +14382,7 @@ dependencies = [
  "git_ui",
  "git_ui_core",
  "gpui",
+ "image",
  "itertools 0.14.0",
  "language",
  "log",
@@ -14391,6 +14393,7 @@ dependencies = [
  "pretty_assertions",
  "project",
  "rayon",
+ "remote",
  "schemars 1.0.4",
  "serde",
  "serde_json",

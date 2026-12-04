@@ -2477,6 +2477,61 @@ async fn test_paste_external_paths(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_paste_image_from_system_clipboard(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "assets": {},
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, ProjectPanel::new);
+    cx.run_until_parked();
+
+    let mut png_bytes = Vec::new();
+    let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
+    img.write_to(
+        &mut std::io::Cursor::new(&mut png_bytes),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+
+    let clipboard_image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png_bytes.clone());
+    cx.write_to_clipboard(ClipboardItem::new_image(&clipboard_image));
+
+    select_path(&panel, "root/assets", cx);
+    assert!(panel.read_with(cx, |panel, cx| panel.has_pasteable_content(cx)));
+
+    panel.update_in(cx, |panel, window, cx| {
+        panel.paste(&Default::default(), window, cx);
+    });
+    cx.executor().run_until_parked();
+
+    let created_files: Vec<_> = fs
+        .files()
+        .into_iter()
+        .filter(|path| path.starts_with(path!("/root/assets")))
+        .collect();
+    assert_eq!(created_files.len(), 1);
+    let created_path = &created_files[0];
+    assert_eq!(
+        created_path.extension().and_then(|e| e.to_str()),
+        Some("png")
+    );
+    assert_eq!(fs.read_file_sync(created_path).unwrap(), png_bytes);
+}
+
+#[gpui::test]
 async fn test_copy_and_cut_write_to_system_clipboard(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 

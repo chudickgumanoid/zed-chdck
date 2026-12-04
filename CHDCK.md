@@ -6,6 +6,7 @@ This fork adds built-in read-only previews to Zed for:
 - **Spreadsheets**: `.xlsx`, `.xls`, `.xlsm`, `.xlsb`, `.ods` (instant native multi-sheet table view with click-to-copy cells, plus optional LibreOffice PDF print layout toggle)
 - **Media files**: `.mp4`, `.webm`, `.mov`, `.mkv`, `.avi`, `.wmv`, `.m4v`, `.mp3`, `.wav`, `.ogg`, `.flac`, `.m4a`, `.aac`, `.opus` (metadata card, optional `ffmpeg` video poster thumbnail, and one-click Open in Default Player / Reveal in Explorer)
 - **Git Changes preview**: Selecting an existing image, document, spreadsheet, or media file in Git Changes opens its native preview instead of an empty text diff (single click reuses a preview tab; secondary confirm pins a tab). Text files and deleted files retain their existing diff behavior.
+- **Native clipboard image paste**: Pressing `Ctrl+V` (or right-click → **Paste**) in the Project Panel when the system clipboard contains a screenshot or copied image saves it directly into the selected folder as `image-YYYYMMDD-HHMMSS.png` (preserving PNG/JPEG/GIF/WebP/SVG, or converting raw Windows BMP/DIB to lossless PNG). Works on both local and WSL/remote projects with zero background helper services.
 
 ## Rendering & Safety
 

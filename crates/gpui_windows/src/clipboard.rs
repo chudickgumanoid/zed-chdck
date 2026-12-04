@@ -34,12 +34,15 @@ static CLIPBOARD_GIF_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("GIF")));
 static CLIPBOARD_PNG_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("PNG")));
+static CLIPBOARD_IMAGE_PNG_FORMAT: LazyLock<u32> =
+    LazyLock::new(|| register_clipboard_format(windows::core::w!("image/png")));
 static CLIPBOARD_JPG_FORMAT: LazyLock<u32> =
     LazyLock::new(|| register_clipboard_format(windows::core::w!("JFIF")));
 
 static IMAGE_FORMATS_MAP: LazyLock<FxHashMap<u32, ImageFormat>> = LazyLock::new(|| {
     let mut map = FxHashMap::default();
     map.insert(*CLIPBOARD_PNG_FORMAT, ImageFormat::Png);
+    map.insert(*CLIPBOARD_IMAGE_PNG_FORMAT, ImageFormat::Png);
     map.insert(*CLIPBOARD_GIF_FORMAT, ImageFormat::Gif);
     map.insert(*CLIPBOARD_JPG_FORMAT, ImageFormat::Jpeg);
     map.insert(*CLIPBOARD_SVG_FORMAT, ImageFormat::Svg);
@@ -94,7 +97,8 @@ pub(crate) fn read_from_clipboard() -> Option<ClipboardItem> {
 
     let mut entries = Vec::new();
     let mut have_text = false;
-    let mut have_image = false;
+    let mut preferred_image_format: Option<u32> = None;
+    let mut have_dib = false;
     let mut have_files = false;
 
     let count = unsafe { CountClipboardFormats() };
@@ -107,17 +111,27 @@ pub(crate) fn read_from_clipboard() -> Option<ClipboardItem> {
                 entries.push(entry);
                 have_text = true;
             }
-        } else if !have_image && is_image_format(format) {
-            if let Some(entry) = read_image(format) {
-                entries.push(entry);
-                have_image = true;
+        } else if IMAGE_FORMATS_MAP.contains_key(&format) {
+            if preferred_image_format.is_none()
+                || IMAGE_FORMATS_MAP.get(&format) == Some(&ImageFormat::Png)
+            {
+                preferred_image_format = Some(format);
             }
+        } else if format == CF_DIB.0 as u32 {
+            have_dib = true;
         } else if !have_files && format == CF_HDROP.0 as u32 {
             if let Some(entry) = read_files() {
                 entries.push(entry);
                 have_files = true;
             }
         }
+    }
+
+    if let Some(entry) = preferred_image_format
+        .and_then(read_image)
+        .or_else(|| have_dib.then(|| read_image(CF_DIB.0 as u32)).flatten())
+    {
+        entries.push(entry);
     }
 
     if entries.is_empty() {
@@ -171,10 +185,6 @@ fn get_clipboard_string(format: u32) -> Option<String> {
     let slice = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u16, words_len) };
     let actual_len = slice.iter().position(|&c| c == 0).unwrap_or(words_len);
     Some(String::from_utf16_lossy(&slice[..actual_len]))
-}
-
-fn is_image_format(format: u32) -> bool {
-    IMAGE_FORMATS_MAP.contains_key(&format) || format == CF_DIB.0 as u32
 }
 
 fn write_string(item: &ClipboardString) -> Result<()> {

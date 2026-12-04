@@ -65,7 +65,7 @@ use ui::{
     ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, prelude::*,
 };
 use util::{
-    ResultExt, TryFutureExt,
+    ResultExt,
     markdown::MarkdownInlineCode,
     maybe,
     paths::{PathExt, PathStyle, compare_paths},
@@ -3686,6 +3686,17 @@ impl ProjectPanel {
             return;
         }
 
+        if let Some(image) = self.image_from_system_clipboard(cx) {
+            let target_entry_id = self
+                .selection
+                .map(|s| s.entry_id)
+                .or(self.state.last_worktree_root_id);
+            if let Some(entry_id) = target_entry_id {
+                self.paste_image_from_clipboard(image, entry_id, window, cx);
+            }
+            return;
+        }
+
         self.paste_from_internal_clipboard(window, cx);
     }
 
@@ -4552,6 +4563,113 @@ impl ProjectPanel {
         None
     }
 
+    fn image_from_system_clipboard(&self, cx: &App) -> Option<gpui::Image> {
+        let clipboard_item = cx.read_from_clipboard()?;
+        for entry in clipboard_item.entries() {
+            if let GpuiClipboardEntry::Image(image) = entry {
+                if !image.bytes().is_empty() {
+                    return Some(image.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn paste_image_from_clipboard(
+        &mut self,
+        clipboard_image: gpui::Image,
+        entry_id: ProjectEntryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((target_directory, worktree)) = maybe!({
+            let project = self.project.read(cx);
+            let worktree = project.worktree_for_entry(entry_id, cx)?;
+            let entry = worktree.read(cx).entry_for_id(entry_id)?;
+            let path = entry.path.clone();
+            let target_directory = if entry.is_dir() {
+                path
+            } else {
+                path.parent()?.into()
+            };
+            Some((target_directory, worktree))
+        }) else {
+            return;
+        };
+
+        let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let workspace = self.workspace.clone();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = async {
+                let (bytes, extension) = cx
+                    .background_spawn(async move { prepare_pasted_image_bytes(clipboard_image) })
+                    .await;
+
+                let (worktree_id, target_path, task) = worktree.update(cx, |worktree, cx| {
+                    let mut suffix = 0usize;
+                    let target_path: Arc<RelPath> = loop {
+                        let file_name = if suffix == 0 {
+                            format!("image-{timestamp}.{extension}")
+                        } else {
+                            format!("image-{timestamp}-{suffix}.{extension}")
+                        };
+                        let candidate =
+                            target_directory.join(RelPath::from_unix_str(&file_name).unwrap());
+                        if worktree.entry_for_path(&candidate).is_none() {
+                            break candidate.into();
+                        }
+                        suffix += 1;
+                    };
+                    let task = worktree.create_entry(target_path.clone(), false, Some(bytes), cx);
+                    (worktree.id(), target_path, task)
+                });
+
+                let created = task
+                    .await
+                    .with_context(|| "failed to paste clipboard image")?;
+                let created_entry_id = match created {
+                    CreatedEntry::Included(entry) => Some(entry.id),
+                    CreatedEntry::Excluded { .. } => None,
+                };
+
+                this.update_in(cx, |this, window, cx| {
+                    if let Some(created_entry_id) = created_entry_id {
+                        let settings = ProjectPanelSettings::get_global(cx);
+                        let mut did_open = false;
+                        if settings.auto_open.should_open_on_paste() {
+                            this.open_entry(created_entry_id, true, false, cx);
+                            did_open = true;
+                        }
+                        if !did_open {
+                            this.expand_entry(worktree_id, created_entry_id, cx);
+                            this.marked_entries.clear();
+                            this.update_visible_entries(
+                                Some((worktree_id, created_entry_id)),
+                                false,
+                                false,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+
+                    this.undo_manager
+                        .record(vec![Change::Created(ProjectPath {
+                            worktree_id,
+                            path: target_path,
+                        })])
+                        .log_err();
+                })?;
+
+                anyhow::Ok(())
+            }
+            .await;
+            result.notify_workspace_async_err(workspace, cx);
+        })
+        .detach();
+    }
+
     fn has_pasteable_content(&self, cx: &App) -> bool {
         if self
             .clipboard
@@ -4561,6 +4679,7 @@ impl ProjectPanel {
             return true;
         }
         self.external_paths_from_system_clipboard(cx).is_some()
+            || self.image_from_system_clipboard(cx).is_some()
     }
 
     fn selected_entry_handle<'a>(
@@ -5101,16 +5220,35 @@ impl ProjectPanel {
         for path in &paths {
             if let Some(name) = path.file_name()
                 && let Some(name) = name.to_str()
+                && let Ok(rel_name) = RelPath::from_unix_str(name)
             {
-                let target_path = target_directory.join(RelPath::from_unix_str(name).unwrap());
+                let target_path = target_directory.join(rel_name);
                 if worktree.read(cx).entry_for_path(&target_path).is_some() {
                     paths_to_replace.push((name.to_string(), path.clone()));
                 }
             }
         }
 
+        let workspace = self.workspace.clone();
+        #[cfg(target_os = "windows")]
+        let wsl_target_dir_task = if let Some(remote::RemoteConnectionOptions::Wsl(options)) =
+            self.project.read(cx).remote_connection_options(cx)
+        {
+            let worktree_id = worktree.read(cx).id();
+            let target_project_path = ProjectPath {
+                worktree_id,
+                path: target_directory.clone(),
+            };
+            self.project
+                .read(cx)
+                .absolute_path(&target_project_path, cx)
+                .map(|abs_path| remote::wsl_path_to_windows_path(options, &abs_path))
+        } else {
+            None
+        };
+
         cx.spawn_in(window, async move |this, cx| {
-            async move {
+            let result = async {
                 for (filename, original_path) in &paths_to_replace {
                     let prompt_message = format!(
                         concat!(
@@ -5143,16 +5281,94 @@ impl ProjectPanel {
                     return Ok(());
                 }
 
-                let (worktree_id, task) = worktree.update(cx, |worktree, cx| {
-                    (
-                        worktree.id(),
-                        worktree.copy_external_entries(target_directory, paths, fs, cx),
-                    )
-                });
+                let worktree_id = worktree.update(cx, |worktree, _| worktree.id());
 
-                let opened_entries: Vec<_> = task
-                    .await
-                    .with_context(|| "failed to copy external paths")?;
+                #[cfg(target_os = "windows")]
+                let opened_entries: Vec<ProjectEntryId> = if let Some(wsl_task) =
+                    wsl_target_dir_task
+                    && let Ok(wsl_target_dir) = wsl_task.await
+                {
+                    let copied_rel_paths: Vec<Arc<RelPath>> = paths
+                        .iter()
+                        .filter_map(|source| {
+                            let name = source.file_name()?.to_str()?;
+                            let rel_name = RelPath::from_unix_str(name).ok()?;
+                            Some(target_directory.join(rel_name).into())
+                        })
+                        .collect();
+                    let copy_pairs: Vec<(Arc<Path>, PathBuf)> = paths
+                        .iter()
+                        .filter_map(|source| {
+                            let file_name = source.file_name()?;
+                            let target = wsl_target_dir.join(file_name);
+                            if source.as_ref() != target.as_path() {
+                                Some((source.clone(), target))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let copy_fs = fs.clone();
+                    cx.background_spawn(async move {
+                        for (source, target) in copy_pairs {
+                            fs::copy_recursive(
+                                copy_fs.as_ref(),
+                                &source,
+                                &target,
+                                fs::CopyOptions {
+                                    overwrite: true,
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "Failed to copy {} to {}",
+                                    source.display(),
+                                    target.display()
+                                )
+                            })?;
+                        }
+                        anyhow::Ok(())
+                    })
+                    .await?;
+
+                    let refresh_task = worktree.update(cx, |worktree, cx| {
+                        let dir_entry_id = worktree
+                            .entry_for_path(&target_directory)
+                            .map(|e| e.id)
+                            .or_else(|| worktree.root_entry().map(|e| e.id));
+                        dir_entry_id.and_then(|id| worktree.expand_entry(id, cx))
+                    });
+                    if let Some(refresh_task) = refresh_task {
+                        refresh_task.await.log_err();
+                    }
+
+                    worktree.update(cx, |worktree, _| {
+                        copied_rel_paths
+                            .iter()
+                            .filter_map(|rel_path| {
+                                worktree.entry_for_path(rel_path).map(|entry| entry.id)
+                            })
+                            .collect()
+                    })
+                } else {
+                    let task = worktree.update(cx, |worktree, cx| {
+                        worktree.copy_external_entries(target_directory, paths, fs, cx)
+                    });
+                    task.await
+                        .with_context(|| "failed to copy external paths")?
+                };
+
+                #[cfg(not(target_os = "windows"))]
+                let opened_entries: Vec<ProjectEntryId> = {
+                    let task = worktree.update(cx, |worktree, cx| {
+                        worktree.copy_external_entries(target_directory, paths, fs, cx)
+                    });
+                    task.await
+                        .with_context(|| "failed to copy external paths")?
+                };
+
                 this.update_in(cx, |this, window, cx| {
                     let mut did_open = false;
                     if open_file_after_drop && !opened_entries.is_empty() {
@@ -5187,10 +5403,12 @@ impl ProjectPanel {
                         .collect();
 
                     this.undo_manager.record(changes).log_err();
-                })
+                })?;
+
+                anyhow::Ok(())
             }
-            .log_err()
-            .await
+            .await;
+            result.notify_workspace_async_err(workspace, cx);
         })
         .detach();
     }
@@ -8484,6 +8702,37 @@ fn explain_move_error(err: anyhow::Error, names: Option<&(String, String)>) -> a
             "Failed to move `{from}` to `{to}`. A file or folder already exists there."
         )),
         _ => err,
+    }
+}
+
+fn prepare_pasted_image_bytes(clipboard_image: gpui::Image) -> (Vec<u8>, &'static str) {
+    match clipboard_image.format {
+        gpui::ImageFormat::Png => (clipboard_image.bytes, "png"),
+        gpui::ImageFormat::Jpeg => (clipboard_image.bytes, "jpg"),
+        gpui::ImageFormat::Gif => (clipboard_image.bytes, "gif"),
+        gpui::ImageFormat::Webp => (clipboard_image.bytes, "webp"),
+        gpui::ImageFormat::Svg => (clipboard_image.bytes, "svg"),
+        other => {
+            if let Ok(decoded) = image::load_from_memory(&clipboard_image.bytes) {
+                let mut png_bytes = Vec::new();
+                if decoded
+                    .write_to(
+                        &mut std::io::Cursor::new(&mut png_bytes),
+                        image::ImageFormat::Png,
+                    )
+                    .is_ok()
+                {
+                    return (png_bytes, "png");
+                }
+            }
+            let ext = match other {
+                gpui::ImageFormat::Bmp => "bmp",
+                gpui::ImageFormat::Tiff => "tiff",
+                gpui::ImageFormat::Ico => "ico",
+                _ => "png",
+            };
+            (clipboard_image.bytes, ext)
+        }
     }
 }
 
